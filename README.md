@@ -46,7 +46,7 @@ Java 21、Spring Boot 3.5.16、Spring Security、H2 文件数据库、Vue 3、Ty
 本项目脚本优先使用本机 `D:\Software\jdk21.0.12_9`，构建完成后恢复原有的 `JAVA_HOME` 和 `PATH`。
 
 ```powershell
-cd C:\Users\260700119\Documents\GitHub\GuGuPan
+cd C:\Projects\GuGuPan
 .\build.ps1
 .\run.ps1
 ```
