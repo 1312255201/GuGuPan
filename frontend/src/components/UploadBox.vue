@@ -12,15 +12,20 @@ import {
 } from "lucide-vue-next";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { api, auth, refreshSession, bytes, message } from "../api";
+import { api, auth, refreshSession, bytes, message, date, toast } from "../api";
 import FileGlyph from "./FileGlyph.vue";
 const props = defineProps<{
   endpoint: string;
   maxBytes: number;
   days?: number;
   disabled?: boolean;
+  singleBatch?: boolean;
 }>();
-const emit = defineEmits<{ complete: [] }>();
+const emit = defineEmits<{
+  complete: [];
+  batchStarted: [];
+  batchReady: [ids: string[], name: string];
+}>();
 interface Task {
   id: number;
   file: File;
@@ -30,6 +35,7 @@ interface Task {
   stage: string;
   uploadId?: string;
   storageKey?: string;
+  expiresAt?: number;
   xhr?: XMLHttpRequest;
 }
 interface UploadStatus {
@@ -52,7 +58,13 @@ function open() {
 }
 defineExpose({ open });
 function add(files: FileList | File[]) {
-  if (props.disabled) return;
+  if (props.disabled || !files.length || (props.singleBatch && tasks.length))
+    return;
+  if (props.singleBatch && files.length > 100) {
+    toast("每次最多分享 100 个文件", "error");
+    return;
+  }
+  if (props.singleBatch) emit("batchStarted");
   for (const file of Array.from(files)) {
     tasks.push({
       id: ++sequence,
@@ -101,7 +113,10 @@ function interrupted(task: Task) {
   return disposed || task.state !== "uploading";
 }
 function label(task: Task) {
-  if (task.state === "done") return "上传完成";
+  if (task.state === "done")
+    return task.expiresAt
+      ? "上传完成 · 保留至 " + date(task.expiresAt)
+      : "上传完成";
   if (task.state === "cancelled") return "已取消";
   if (task.state === "paused") return "已暂停，可继续上传";
   if (task.state === "error") return task.error;
@@ -268,11 +283,22 @@ async function process() {
         }
         if (interrupted(current)) continue;
         current.stage = "正在保存并校验完整文件…";
-        await api(`${endpoint}/${status.id}/complete`, "POST");
+        const receipt = await api<{ expiresAt: number }>(
+          `${endpoint}/${status.id}/complete`,
+          "POST",
+        );
+        current.expiresAt = receipt.expiresAt;
         cached(current.storageKey, null);
         current.state = "done";
         current.progress = 100;
         emit("complete");
+        if (props.singleBatch && tasks.every((item) => item.state === "done")) {
+          emit(
+            "batchReady",
+            tasks.map((item) => item.uploadId!),
+            tasks[0].file.name,
+          );
+        }
       } catch (error) {
         if (!interrupted(current)) {
           current.state = "error";
@@ -304,7 +330,7 @@ onBeforeUnmount(() => {
       type="file"
       multiple
       class="visually-hidden"
-      :disabled="disabled"
+      :disabled="disabled || (singleBatch && tasks.length > 0)"
       aria-label="选择上传文件"
       @change="selected"
     />
@@ -321,7 +347,7 @@ onBeforeUnmount(() => {
     <button
       class="button secondary"
       type="button"
-      :disabled="disabled"
+      :disabled="disabled || (singleBatch && tasks.length > 0)"
       @click="open"
     >
       <Plus :size="17" />选择文件
@@ -334,6 +360,7 @@ onBeforeUnmount(() => {
     <div class="queue-heading">
       <strong>传输列表</strong
       ><button
+        v-if="!singleBatch"
         class="text-button"
         @click="
           tasks.splice(

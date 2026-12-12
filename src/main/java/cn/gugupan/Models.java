@@ -7,11 +7,11 @@ public final class Models {
     private Models() {}
 
     public record FileItem(String id, String name, long size, String inboxToken,
-                           long expiresAt, long createdAt) {}
+                           long expiresAt, long createdAt, boolean processed) {}
 
     public record LinkItem(String token, String code, String kind, String title, String note,
                            boolean passwordProtected, long expiresAt, boolean revoked,
-                           long quotaBytes, int maxFiles, long maxFileBytes, long createdAt) {}
+                           long quotaBytes, int maxFiles, long maxFileBytes, long createdAt, Integer retentionDays, boolean paused) {}
 
     public record Settings(String username, long quotaBytes, long maxFileBytes, int retentionDays) {}
 
@@ -22,8 +22,12 @@ public final class Models {
 
     public record InboxRequest(@NotBlank @Size(max = 120) String title,
                                @Size(max = 500) String note, @Size(max = 64) String password,
-                               @Min(1) @Max(30) int days, @Min(1) @Max(1125899906842624L) long quotaBytes,
-                               @Min(1) @Max(1000) int maxFiles, @Min(1) @Max(1125899906842624L) long maxFileBytes) {}
+                               @Min(0) @Max(30) int days, @Min(1) @Max(1125899906842624L) long quotaBytes,
+                               @Min(1) @Max(1000) int maxFiles, @Min(1) @Max(1125899906842624L) long maxFileBytes, @Min(1) @Max(365) Integer retentionDays) {}
+
+    public record InboxUpdate(Boolean permanent, Boolean paused, @Min(1) @Max(365) Integer retentionDays) {}
+    public record FileSelection(@NotEmpty @Size(max = 100) List<@NotBlank String> ids) {}
+    public record PendingUpload(String id, String name, String inboxToken, long size, long uploadedBytes, long expiresAt) {}
 
     public record PasswordRequest(@NotBlank @Size(max = 128) String password) {}
     public record ChangePasswordRequest(@NotBlank @Size(max = 128) String currentPassword,

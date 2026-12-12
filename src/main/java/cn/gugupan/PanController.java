@@ -106,14 +106,28 @@ public class PanController {
     }
 
     @PostMapping("/admin/shares")
-    LinkItem share(@Valid @RequestBody ShareRequest request) {
-        return service.createShare(request);
+    LinkItem share(@Valid @RequestBody ShareRequest request, @RequestHeader(value = "Idempotency-Key", required = false) UUID batchId) {
+        return service.createShare(request, batchId);
     }
 
     @PostMapping("/admin/inboxes")
     LinkItem inbox(@Valid @RequestBody InboxRequest request) {
         return service.createInbox(request);
     }
+
+    @PatchMapping("/admin/inboxes/{token}")
+    LinkItem updateInbox(@PathVariable String token, @Valid @RequestBody InboxUpdate request) {
+        return service.updateInbox(token, request);
+    }
+
+    @PostMapping("/admin/files/processed")
+    void markProcessed(@Valid @RequestBody FileSelection selection) { service.markProcessed(selection.ids()); }
+
+    @GetMapping("/admin/upload-tasks")
+    List<PendingUpload> pending() { return chunks.pending(); }
+
+    @DeleteMapping("/admin/upload-tasks/{id}")
+    void cancelPending(@PathVariable UUID id) throws IOException { chunks.cancelPending(id.toString()); }
 
     @DeleteMapping("/admin/links/{token}")
     Map<String, Boolean> revoke(@PathVariable String token) {
@@ -138,6 +152,7 @@ public class PanController {
         result.put("files", !locked && !"INBOX".equals(link.kind()) ? service.shareFiles(token) : List.of());
         if (!locked && "INBOX".equals(link.kind())) {
             result.put("usage", service.inboxUsage(token));
+            result.put("retentionDays", link.retentionDays() == null ? service.settings().retentionDays() : link.retentionDays());
             result.put("systemMaxFileBytes", service.settings().maxFileBytes());
         }
         if (!locked && "TEXT".equals(link.kind())) {
@@ -191,7 +206,7 @@ public class PanController {
         requireGrant(link, request.getSession());
         FileItem file = service.upload(request.getInputStream(), name, request.getContentLengthLong(), null, token);
         // Visitors get a receipt. They cannot use it to list or download inbox contents.
-        return Map.of("name", file.name(), "size", file.size(), "received", true);
+        return Map.of("name", file.name(), "size", file.size(), "received", true, "expiresAt", file.expiresAt());
     }
 
     @PostMapping("/admin/texts")
@@ -229,7 +244,7 @@ public class PanController {
                                        @PathVariable String id, HttpServletRequest http) throws IOException {
         checkUploadAccess(token, http);
         FileItem file = chunks.finish(id, token);
-        return Map.of("name", file.name(), "size", file.size(), "received", true);
+        return Map.of("name", file.name(), "size", file.size(), "received", true, "expiresAt", file.expiresAt());
     }
 
     @DeleteMapping({"/admin/uploads/{id}", "/public/links/{token}/uploads/{id}"})

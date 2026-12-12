@@ -50,3 +50,9 @@ CREATE TABLE IF NOT EXISTS upload_parts (
   part_index INT NOT NULL,
   PRIMARY KEY(upload_id, part_index)
 );
+
+ALTER TABLE transfer_links ADD COLUMN IF NOT EXISTS retention_days INT;
+ALTER TABLE transfer_links ADD COLUMN IF NOT EXISTS paused BOOLEAN DEFAULT FALSE NOT NULL;
+ALTER TABLE transfer_links ADD COLUMN IF NOT EXISTS batch_id UUID;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_link_batch ON transfer_links(batch_id);
+ALTER TABLE stored_files ADD COLUMN IF NOT EXISTS processed BOOLEAN DEFAULT FALSE NOT NULL;

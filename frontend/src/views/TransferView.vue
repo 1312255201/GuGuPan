@@ -116,7 +116,11 @@ watch(token, () => {
         <h1>{{ data.link.title }}</h1>
         <p v-if="data.link.note" class="transfer-note">{{ data.link.note }}</p>
         <div class="transfer-expiry">
-          <Clock3 :size="14" />{{ date(data.link.expiresAt) }} 到期
+          <Clock3 :size="14" />{{
+            data.link.expiresAt
+              ? date(data.link.expiresAt) + " 到期"
+              : "长期有效"
+          }}
         </div>
         <form
           v-if="data.locked"
@@ -190,7 +194,11 @@ watch(token, () => {
           ><p class="inbox-instruction">
             选择需要发送的文件，上传完成后对方即可收到。
           </p>
-          <div v-if="full" class="inline-error">
+          <div v-if="data.link.paused" class="inline-error">
+            此收件箱已暂停收件
+            <button class="text-button" @click="load">刷新状态</button>
+          </div>
+          <div v-else-if="full" class="inline-error">
             此收件箱已满，请联系收件人。
           </div>
           <UploadBox
@@ -203,7 +211,8 @@ watch(token, () => {
                 remaining,
               )
             "
-            :disabled="full"
+            :disabled="full || data.link.paused"
+            :days="data.retentionDays"
             @complete="completed"
           />
           <p class="form-help">

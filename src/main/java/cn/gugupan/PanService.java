@@ -28,13 +28,13 @@ public class PanService {
     private static final Logger LOG = LoggerFactory.getLogger(PanService.class);
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final String CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
-    private static final String FILE_COLUMNS = "id, original_name, size_bytes, inbox_token, expires_at, created_at";
-    private static final String LINK_COLUMNS = "token, pickup_code, kind, title, note, password_hash, expires_at, revoked, quota_bytes, max_files, max_file_bytes, created_at";
+    private static final String FILE_COLUMNS = "id, original_name, size_bytes, inbox_token, expires_at, created_at, processed";
+    private static final String LINK_COLUMNS = "token, pickup_code, kind, title, note, password_hash, expires_at, revoked, quota_bytes, max_files, max_file_bytes, created_at, retention_days, paused";
     private static final long GIB = 1024L * 1024 * 1024;
     private static final long DAY_MS = Duration.ofDays(1).toMillis();
     private static final RowMapper<FileItem> FILE_MAPPER = (row, index) -> new FileItem(
             row.getString("id"), row.getString("original_name"), row.getLong("size_bytes"),
-            row.getString("inbox_token"), row.getLong("expires_at"), row.getLong("created_at"));
+            row.getString("inbox_token"), row.getLong("expires_at"), row.getLong("created_at"), row.getBoolean("processed"));
     private static final RowMapper<LinkItem> LINK_MAPPER = (row, index) -> mapLink(row);
 
     private record Reservation(long bytes, String inboxToken) {}
@@ -196,10 +196,10 @@ public class PanService {
             }
             synchronized (quotaLock) {
                 if (inboxToken != null) {
-                    activeLink(inboxToken, "INBOX");
+                    acceptingInbox(inboxToken);
                 }
                 long now = System.currentTimeMillis();
-                FileItem result = new FileItem(id, name, size, inboxToken, now + days * DAY_MS, now);
+                FileItem result = new FileItem(id, name, size, inboxToken, now + days * DAY_MS, now, false);
                 Files.move(temporary, destination, StandardCopyOption.ATOMIC_MOVE);
                 transactions.executeWithoutResult(status -> jdbc.update(
                         "INSERT INTO stored_files (id, original_name, size_bytes, inbox_token, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -229,7 +229,8 @@ public class PanService {
             }
             long max = settings.maxFileBytes();
             if (inboxToken != null) {
-                LinkItem inbox = activeLink(inboxToken, "INBOX");
+                LinkItem inbox = acceptingInbox(inboxToken);
+                days = inbox.retentionDays() == null ? settings.retentionDays() : inbox.retentionDays();
                 max = Math.min(max, inbox.maxFileBytes());
                 long pending = reservations.values().stream().filter(item -> inboxToken.equals(item.inboxToken())).count();
                 Long count = jdbc.queryForObject("SELECT COUNT(*) FROM stored_files WHERE inbox_token = ?", Long.class, inboxToken);
@@ -245,7 +246,7 @@ public class PanService {
                 throw new ApiException(413, "存储空间不足");
             }
             if (inboxToken != null) {
-                LinkItem inbox = activeLink(inboxToken, "INBOX");
+                LinkItem inbox = acceptingInbox(inboxToken);
                 if (reserved > inbox.quotaBytes() - usedBytes(inboxToken) - reservedBytes(inboxToken)) {
                     throw new ApiException(413, "收件箱剩余容量不足");
                 }
@@ -262,9 +263,9 @@ public class PanService {
 
     FileItem finishUpload(String id, String name, long size, int days, String inboxToken, Path staging) throws IOException {
         synchronized (quotaLock) {
-            if (inboxToken != null) activeLink(inboxToken, "INBOX");
+            if (inboxToken != null) acceptingInbox(inboxToken);
             long now = System.currentTimeMillis();
-            FileItem result = new FileItem(id, name, size, inboxToken, now + days * DAY_MS, now);
+            FileItem result = new FileItem(id, name, size, inboxToken, now + days * DAY_MS, now, false);
             Path destination = filePath(id);
             // A previous process may have moved the bytes just before its transaction was rolled back.
             if (Files.exists(staging)) Files.move(staging, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
@@ -323,7 +324,7 @@ public class PanService {
 
     public LinkItem activeLink(String token, String kind) {
         LinkItem link = link(token);
-        if (link.revoked() || link.expiresAt() <= System.currentTimeMillis()) {
+        if (link.revoked() || (link.expiresAt() != 0 && link.expiresAt() <= System.currentTimeMillis())) {
             throw new ApiException(410, "链接已过期或已关闭");
         }
         if (kind != null && !kind.equals(link.kind())) {
@@ -345,7 +346,7 @@ public class PanService {
     }
 
     public List<FileItem> shareFiles(String token) {
-        return jdbc.query("SELECT f.id, f.original_name, f.size_bytes, f.inbox_token, f.expires_at, f.created_at "
+        return jdbc.query("SELECT f.id, f.original_name, f.size_bytes, f.inbox_token, f.expires_at, f.created_at, f.processed "
                         + "FROM stored_files f JOIN share_files s ON f.id = s.file_id WHERE s.link_token = ? AND f.expires_at > ? ORDER BY f.created_at",
                 FILE_MAPPER, token, System.currentTimeMillis());
     }
@@ -357,12 +358,19 @@ public class PanService {
         }
     }
 
-    public LinkItem createShare(ShareRequest request) {
+    public LinkItem createShare(ShareRequest request) { return createShare(request, null); }
+
+    public LinkItem createShare(ShareRequest request, UUID batchId) {
         synchronized (quotaLock) {
+            if (batchId != null) {
+                List<String> existing = jdbc.queryForList("SELECT token FROM transfer_links WHERE batch_id = ?", String.class, batchId);
+                if (!existing.isEmpty()) return link(existing.getFirst());
+            }
             List<String> ids = request.fileIds().stream().distinct().toList();
             ids.forEach(this::availableFile);
             return transactions.execute(status -> {
                 LinkItem link = insertLink("SHARE", request.title(), request.note(), request.password(), request.days(), 0, 0, 0);
+                if (batchId != null) jdbc.update("UPDATE transfer_links SET batch_id = ? WHERE token = ?", batchId, link.token());
                 for (String id : ids) {
                     jdbc.update("INSERT INTO share_files (link_token, file_id) VALUES (?, ?)", link.token(), id);
                 }
@@ -378,8 +386,39 @@ public class PanService {
                     || request.maxFileBytes() > request.quotaBytes()) {
                 throw new ApiException(400, "收件箱限制不能超过系统限制，单文件大小不能超过收件箱容量");
             }
-            return insertLink("INBOX", request.title(), request.note(), request.password(), request.days(),
-                    request.quotaBytes(), request.maxFiles(), request.maxFileBytes());
+            return transactions.execute(status -> {
+                LinkItem created = insertLink("INBOX", request.title(), request.note(), request.password(), request.days(),
+                        request.quotaBytes(), request.maxFiles(), request.maxFileBytes());
+                return updateInbox(created.token(), new InboxUpdate(null, null,
+                        request.retentionDays() == null ? settings.retentionDays() : request.retentionDays()));
+            });
+        }
+    }
+
+    LinkItem acceptingInbox(String token) {
+        LinkItem inbox = activeLink(token, "INBOX");
+        if (inbox.paused()) throw new ApiException(409, "此收件箱已暂停收件");
+        return inbox;
+    }
+
+    public LinkItem updateInbox(String token, InboxUpdate request) {
+        synchronized (quotaLock) {
+            activeLink(token, "INBOX");
+            jdbc.update("UPDATE transfer_links SET retention_days = COALESCE(?, retention_days), paused = COALESCE(?, paused), "
+                    + "expires_at = CASE WHEN ? THEN 0 ELSE expires_at END WHERE token = ?", request.retentionDays(),
+                    request.paused(), Boolean.TRUE.equals(request.permanent()), token);
+            return link(token);
+        }
+    }
+
+    public void markProcessed(List<String> ids) {
+        synchronized (quotaLock) {
+            transactions.executeWithoutResult(status -> {
+                for (String id : ids.stream().distinct().toList()) {
+                    if (jdbc.update("UPDATE stored_files SET processed = TRUE WHERE id = ? AND inbox_token IS NOT NULL AND expires_at > ?",
+                            id, System.currentTimeMillis()) != 1) throw new ApiException(409, "请选择仍有效的收件文件");
+                }
+            });
         }
     }
 
@@ -409,7 +448,7 @@ public class PanService {
         long now = System.currentTimeMillis();
         jdbc.update("INSERT INTO transfer_links (token, pickup_code, kind, title, note, password_hash, expires_at, revoked, quota_bytes, max_files, max_file_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, FALSE, ?, ?, ?, ?)",
                 token, code, kind, title.trim(), note == null ? "" : note.trim(), hash,
-                now + days * DAY_MS, quota, maxFiles, maxFile, now);
+                days == 0 ? 0L : now + days * DAY_MS, quota, maxFiles, maxFile, now);
         return link(token);
     }
 
@@ -504,6 +543,6 @@ public class PanService {
         return new LinkItem(row.getString("token"), row.getString("pickup_code"), row.getString("kind"),
                 row.getString("title"), row.getString("note"), row.getString("password_hash") != null,
                 row.getLong("expires_at"), row.getBoolean("revoked"), row.getLong("quota_bytes"),
-                row.getInt("max_files"), row.getLong("max_file_bytes"), row.getLong("created_at"));
+                row.getInt("max_files"), row.getLong("max_file_bytes"), row.getLong("created_at"), row.getObject("retention_days", Integer.class), row.getBoolean("paused"));
     }
 }

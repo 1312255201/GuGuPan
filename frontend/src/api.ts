@@ -5,6 +5,7 @@ export interface FileItem {
   name: string;
   size: number;
   inboxToken: string | null;
+  processed: boolean;
   expiresAt: number;
   createdAt: number;
 }
@@ -17,6 +18,8 @@ export interface LinkItem {
   passwordProtected: boolean;
   expiresAt: number;
   revoked: boolean;
+  paused: boolean;
+  retentionDays: number | null;
   quotaBytes: number;
   maxFiles: number;
   maxFileBytes: number;
@@ -41,6 +44,7 @@ export interface PublicLink {
   files: FileItem[];
   usage?: { usedBytes: number; fileCount: number };
   systemMaxFileBytes?: number;
+  retentionDays?: number;
 }
 
 export const auth = reactive({
@@ -71,8 +75,9 @@ export async function api<T>(
   path: string,
   method = "GET",
   body?: unknown,
+  extraHeaders: Record<string, string> = {},
 ): Promise<T> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...extraHeaders };
   const options: RequestInit = {
     method,
     headers,

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch, onMounted } from "vue";
+import { computed, ref, watch, onMounted, onBeforeUnmount } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import {
   FolderOpen,
@@ -32,6 +32,8 @@ import Brand from "../components/Brand.vue";
 import FileGlyph from "../components/FileGlyph.vue";
 import UploadBox from "../components/UploadBox.vue";
 import Modal from "../components/Modal.vue";
+import QuickSend from "../components/QuickSend.vue";
+import UploadTasks from "../components/UploadTasks.vue";
 import TextPanel from "../components/TextPanel.vue";
 import {
   api,
@@ -61,6 +63,57 @@ const query = ref("");
 const source = ref("all");
 const selected = ref<string[]>([]);
 const page = ref(1);
+const quickSend = ref(false);
+const editingInbox = ref<LinkItem>();
+const retention = ref(7);
+const makePermanent = ref(false);
+const boxFilter = ref("");
+const pendingOnly = ref(false);
+const pendingCounts = computed(() => {
+  const counts = new Map<string, number>();
+  for (const file of allFiles.value) {
+    if (file.inboxToken && !file.processed && file.expiresAt > Date.now())
+      counts.set(file.inboxToken, (counts.get(file.inboxToken) ?? 0) + 1);
+  }
+  return counts;
+});
+const pendingTotal = computed(() =>
+  [...pendingCounts.value.values()].reduce((a, b) => a + b, 0),
+);
+async function viewReceived(token: string) {
+  await router.push("/admin");
+  source.value = "received";
+  boxFilter.value = token;
+  pendingOnly.value = true;
+}
+async function markSelected() {
+  try {
+    await api("/admin/files/processed", "POST", { ids: selected.value });
+    selected.value = [];
+    await load();
+  } catch (error) {
+    toast(message(error), "error");
+  }
+}
+function editBox(link: LinkItem) {
+  editingInbox.value = link;
+  retention.value =
+    link.retentionDays ?? stats.value?.settings.retentionDays ?? 7;
+  makePermanent.value = link.expiresAt === 0;
+  formError.value = "";
+}
+async function updateBox(link: LinkItem, payload: object) {
+  saving.value = true;
+  try {
+    await api("/admin/inboxes/" + link.token, "PATCH", payload);
+    editingInbox.value = undefined;
+    await load();
+  } catch (error) {
+    toast(message(error), "error");
+  } finally {
+    saving.value = false;
+  }
+}
 const archiveQuery = computed(() =>
   new URLSearchParams({ ids: selected.value.join(",") }).toString(),
 );
@@ -110,7 +163,8 @@ const subheading = computed(
       settings: "管理存储空间和管理员账号。",
     })[tab.value],
 );
-const active = (link: LinkItem) => !link.revoked && link.expiresAt > Date.now();
+const active = (link: LinkItem) =>
+  !link.revoked && (!link.expiresAt || link.expiresAt > Date.now());
 const activeShares = computed(
   () =>
     allLinks.value.filter((link) => link.kind === "SHARE" && active(link))
@@ -122,7 +176,10 @@ const filteredFiles = computed(() =>
       file.name.toLowerCase().includes(query.value.toLowerCase()) &&
       (source.value === "all" ||
         (source.value === "received"
-          ? file.inboxToken !== null
+          ? file.inboxToken !== null &&
+            (!boxFilter.value || file.inboxToken === boxFilter.value) &&
+            (!pendingOnly.value ||
+              (!file.processed && file.expiresAt > Date.now()))
           : file.inboxToken === null)),
   ),
 );
@@ -163,7 +220,8 @@ const inboxNames = computed(
         .map((link) => [link.token, link.title]),
     ),
 );
-watch([query, source], () => {
+watch([query, source, boxFilter, pendingOnly], () => {
+  selected.value = [];
   page.value = 1;
 });
 watch(pageCount, (count) => {
@@ -181,7 +239,9 @@ watch(
   },
 );
 
+let loadVersion = 0;
 async function load() {
+  const version = ++loadVersion;
   loadError.value = "";
   try {
     const [files, links, summary] = await Promise.all([
@@ -189,6 +249,7 @@ async function load() {
       api<LinkItem[]>("/admin/links"),
       api<Stats>("/admin/stats"),
     ]);
+    if (version !== loadVersion) return;
     allFiles.value = files;
     allLinks.value = links;
     stats.value = summary;
@@ -201,7 +262,12 @@ async function load() {
     loading.value = false;
   }
 }
+let timer: ReturnType<typeof setInterval>;
+onBeforeUnmount(() => clearInterval(timer));
 onMounted(async () => {
+  timer = setInterval(() => {
+    if (!document.hidden) void load();
+  }, 15000);
   await load();
   if (stats.value) {
     settingsQuota.value = stats.value.settings.quotaBytes / gib;
@@ -224,7 +290,8 @@ function openCreate(kind: "share" | "inbox", file?: FileItem) {
       : "";
   note.value = "";
   password.value = "";
-  days.value = kind === "share" ? 3 : 1;
+  days.value = kind === "share" ? 3 : 0;
+  retention.value = stats.value?.settings.retentionDays ?? 7;
   formError.value = "";
   inboxQuota.value = Math.min(
     2,
@@ -262,6 +329,7 @@ async function createLink() {
             quotaBytes: Math.round(inboxQuota.value * gib),
             maxFileBytes: Math.round(inboxMaxFile.value * gib),
             maxFiles: inboxMaxFiles.value,
+            retentionDays: retention.value,
           });
     resultPassword.value = password.value;
     await showResult(result.value, true);
@@ -395,7 +463,11 @@ async function changePassword() {
           ><FileText :size="20" />文本中转</RouterLink
         >
         <RouterLink to="/admin/inboxes" :class="{ active: tab === 'inboxes' }"
-          ><Inbox :size="20" />收件箱</RouterLink
+          ><Inbox :size="20" />收件箱<span
+            v-if="pendingTotal"
+            class="nav-count"
+            >{{ pendingTotal }}</span
+          ></RouterLink
         >
         <RouterLink to="/admin/settings" :class="{ active: tab === 'settings' }"
           ><Settings2 :size="20" />系统设置</RouterLink
@@ -481,6 +553,9 @@ async function changePassword() {
               :days="stats.settings.retentionDays"
               @complete="load"
             />
+            <button class="button secondary" @click="quickSend = true">
+              <Link2 :size="16" />快速发送
+            </button>
             <div class="stats-grid">
               <div class="stat-card">
                 <span class="stat-icon green"><HardDrive :size="20" /></span>
@@ -537,12 +612,35 @@ async function changePassword() {
                   />
                 </div>
               </div>
+              <div v-if="source === 'received'" class="links-toolbar">
+                <select v-model="boxFilter" aria-label="按收件箱筛选">
+                  <option value="">全部收件箱</option>
+                  <option
+                    v-for="[token, name] in inboxNames"
+                    :key="token"
+                    :value="token"
+                  >
+                    {{ name }}
+                  </option>
+                </select>
+                <label
+                  ><input type="checkbox" v-model="pendingOnly" />
+                  只看待处理</label
+                >
+              </div>
               <div v-if="selected.length" class="selection-bar">
                 <a
                   class="text-button"
                   :href="`/api/admin/files/archive?${archiveQuery}`"
                   ><Download :size="16" />打包下载</a
                 >
+                <button
+                  v-if="source === 'received'"
+                  class="text-button"
+                  @click="markSelected"
+                >
+                  标记为已处理
+                </button>
                 <span>已选择 {{ selected.length }} 个文件</span
                 ><button class="text-button" @click="openCreate('share')">
                   <Link2 :size="16" />创建分享</button
@@ -589,7 +687,20 @@ async function changePassword() {
                           <FileGlyph :name="file.name" />
                           <div>
                             <strong :title="file.name">{{ file.name }}</strong
-                            ><small>{{ date(file.createdAt) }}</small>
+                            ><small
+                              >{{ date(file.createdAt) }}
+                              <template v-if="file.inboxToken"
+                                >· {{ file.processed ? "已处理" : "待处理" }}
+                                <b
+                                  v-if="
+                                    !file.processed &&
+                                    file.expiresAt > Date.now() &&
+                                    file.expiresAt - Date.now() < 86400000
+                                  "
+                                  >· 即将到期</b
+                                ></template
+                              ></small
+                            >
                           </div>
                         </div>
                       </td>
@@ -731,7 +842,9 @@ async function changePassword() {
                       link.revoked
                         ? "已关闭"
                         : active(link)
-                          ? "使用中"
+                          ? link.paused
+                            ? "暂停收件"
+                            : "使用中"
                           : "已过期"
                     }}</span
                   >
@@ -747,13 +860,44 @@ async function changePassword() {
                 </p>
                 <div class="link-meta">
                   <span
-                    ><Clock3 :size="14" />{{ date(link.expiresAt) }} 到期</span
+                    ><Clock3 :size="14" />{{
+                      link.expiresAt
+                        ? date(link.expiresAt) + " 到期"
+                        : "长期有效"
+                    }}</span
                   ><span v-if="link.passwordProtected"
                     ><LockKeyhole :size="14" />密码保护</span
                   ><span v-if="link.kind === 'INBOX'"
                     >最多 {{ link.maxFiles }} 个文件 ·
                     {{ bytes(link.quotaBytes) }}</span
                   >
+                </div>
+                <div v-if="link.kind === 'INBOX'" class="link-meta">
+                  <button class="text-button" @click="viewReceived(link.token)">
+                    待处理 {{ pendingCounts.get(link.token) ?? 0 }} 件
+                  </button>
+                  <span
+                    >文件保留
+                    {{
+                      link.retentionDays ?? stats.settings.retentionDays
+                    }}
+                    天</span
+                  >
+                </div>
+                <div
+                  v-if="link.kind === 'INBOX' && active(link)"
+                  class="link-card-footer"
+                >
+                  <button class="text-button" @click="editBox(link)">
+                    收件设置
+                  </button>
+                  <button
+                    class="text-button"
+                    :disabled="saving"
+                    @click="updateBox(link, { paused: !link.paused })"
+                  >
+                    {{ link.paused ? "恢复收件" : "暂停收件" }}
+                  </button>
                 </div>
                 <div class="code-row">
                   <span>取件码</span><strong>{{ link.code }}</strong
@@ -817,6 +961,7 @@ async function changePassword() {
             </div>
           </template>
           <template v-else-if="tab === 'settings'">
+            <UploadTasks :stats="stats" :names="inboxNames" @changed="load" />
             <div class="settings-grid">
               <section class="settings-card">
                 <div class="settings-heading">
@@ -903,6 +1048,53 @@ async function changePassword() {
         </footer>
       </main>
     </div>
+    <QuickSend
+      v-if="quickSend && stats"
+      :max-bytes="stats.settings.maxFileBytes"
+      @close="
+        quickSend = false;
+        load();
+      "
+      @created="
+        (link, pass) => {
+          quickSend = false;
+          textCreated(link, pass);
+        }
+      "
+    />
+    <Modal
+      v-if="editingInbox"
+      title="收件设置"
+      @close="editingInbox = undefined"
+    >
+      <form
+        class="form-stack"
+        @submit.prevent="
+          updateBox(editingInbox!, {
+            retentionDays: retention,
+            permanent: makePermanent,
+          })
+        "
+      >
+        <label
+          >新文件保留天数<input
+            v-model.number="retention"
+            type="number"
+            min="1"
+            max="365"
+            required
+        /></label>
+        <label
+          ><input
+            v-model="makePermanent"
+            type="checkbox"
+            :disabled="!editingInbox.expiresAt"
+          />
+          原地址长期有效</label
+        >
+        <button class="button primary" :disabled="saving">保存</button>
+      </form>
+    </Modal>
     <Modal
       v-if="modal === 'share' || modal === 'inbox'"
       :title="modal === 'share' ? '创建分享链接' : '新建收件箱'"
@@ -930,6 +1122,7 @@ async function changePassword() {
         <div class="form-row">
           <label
             >链接有效期<select v-model.number="days">
+              <option v-if="modal === 'inbox'" :value="0">长期有效</option>
               <option :value="1">1 天</option>
               <option :value="3">3 天</option>
               <option :value="7">7 天</option>
@@ -946,8 +1139,16 @@ async function changePassword() {
               placeholder="至少 4 个字符"
           /></label>
         </div>
-        <template v-if="modal === 'inbox'"
-          ><div class="form-row">
+        <template v-if="modal === 'inbox'">
+          <label
+            >文件保留天数<input
+              type="number"
+              v-model.number="retention"
+              min="1"
+              max="365"
+              required
+          /></label>
+          <div class="form-row">
             <label
               >收件总容量（GB）<input
                 v-model.number="inboxQuota"
@@ -1034,7 +1235,10 @@ async function changePassword() {
           <span>访问密码</span><strong>{{ resultPassword || "已设置" }}</strong>
         </div>
         <div>
-          <span>有效期至</span><strong>{{ date(result.expiresAt) }}</strong>
+          <span>有效期至</span
+          ><strong>{{
+            result.expiresAt ? date(result.expiresAt) : "长期有效"
+          }}</strong>
         </div>
       </div>
       <img v-if="qr" class="qr-image" :src="qr" alt="扫描二维码打开链接" />

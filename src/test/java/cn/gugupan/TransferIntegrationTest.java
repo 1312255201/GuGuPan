@@ -101,7 +101,7 @@ class TransferIntegrationTest {
 
     @Test
     void inboxReceiptsDoNotExposeFilesAndLimitsAreEnforced() throws Exception {
-        var inbox = service.createInbox(new InboxRequest("收件", "", "", 1, 5, 2, 4));
+        var inbox = service.createInbox(new InboxRequest("收件", "", "", 1, 5, 2, 4, null));
         String base = "/api/public/links/" + inbox.token();
         mvc.perform(post(base + "/files").with(csrf()).param("name", "large.bin")
                 .contentType(MediaType.APPLICATION_OCTET_STREAM).content(new byte[5])).andExpect(status().isPayloadTooLarge());
@@ -219,8 +219,8 @@ class TransferIntegrationTest {
 
     @Test
     void inboxChunksEnforcePasswordOwnershipRevocationAndCleanup() throws Exception {
-        var inbox = service.createInbox(new InboxRequest("分片收件", "", "1234", 1, 10, 2, 10));
-        var other = service.createInbox(new InboxRequest("另一收件箱", "", "", 1, 10, 2, 10));
+        var inbox = service.createInbox(new InboxRequest("分片收件", "", "1234", 1, 10, 2, 10, null));
+        var other = service.createInbox(new InboxRequest("另一收件箱", "", "", 1, 10, 2, 10, null));
         MockHttpSession session = new MockHttpSession();
         String base = "/api/public/links/" + inbox.token();
         String id = UUID.randomUUID().toString();
@@ -316,6 +316,82 @@ class TransferIntegrationTest {
         mvc.perform(get(base + "/archive").session(session)).andExpect(status().isGone());
         mvc.perform(get("/api/admin/files/archive").param("ids", "missing").with(user("admin").roles("ADMIN")))
                 .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void permanentInboxKeepsItsAddressAndUsesPerUploadRetention() throws Exception {
+        var old = service.createInbox(new InboxRequest("旧地址", "", "", 1, 100, 4, 100, null));
+        String token = old.token();
+        String base = "/api/public/links/" + token;
+        mvc.perform(patch("/api/admin/inboxes/" + token).with(user("admin").roles("ADMIN")).with(csrf())
+                .contentType(MediaType.APPLICATION_JSON).content("{\"permanent\":true,\"retentionDays\":3}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.expiresAt").value(0))
+                .andExpect(jsonPath("$.code").value(old.code()));
+        mvc.perform(get(base)).andExpect(jsonPath("$.retentionDays").value(3));
+        String id = UUID.randomUUID().toString();
+        byte[] data = {1, 2, 3};
+        chunks.create(new Models.UploadRequest(id, "收到.bin", data.length, hash(data), 365), token);
+        chunks.part(id, token, 0, hash(data), new ByteArrayInputStream(data));
+        service.updateInbox(token, new Models.InboxUpdate(null, true, 1));
+        mvc.perform(get(base)).andExpect(jsonPath("$.link.paused").value(true));
+        mvc.perform(post(base + "/uploads/" + id + "/complete").with(csrf())).andExpect(status().isConflict());
+        mvc.perform(post(base + "/files").with(csrf()).param("name","blocked.txt")
+                .contentType(MediaType.APPLICATION_OCTET_STREAM).content(data)).andExpect(status().isConflict());
+        service.updateInbox(token, new Models.InboxUpdate(null, false, null));
+        mvc.perform(post(base + "/uploads/" + id + "/complete").with(csrf())).andExpect(status().isOk())
+                .andExpect(jsonPath("$.expiresAt").isNumber()).andExpect(jsonPath("$.id").doesNotExist());
+        var previous = service.file(id);
+        assertThat(previous.expiresAt() - previous.createdAt()).isEqualTo(3 * 86400000L);
+        var next = service.upload(new ByteArrayInputStream(data), "next.bin", 3, 365, token);
+        assertThat(next.expiresAt() - next.createdAt()).isEqualTo(86400000L);
+        service.markProcessed(List.of(id));
+        assertThat(service.file(id).processed()).isTrue();
+        assertThat(service.file(next.id()).processed()).isFalse();
+        assertThatThrownBy(() -> service.markProcessed(List.of(next.id(),"missing"))).isInstanceOf(ApiException.class);
+        assertThat(service.file(next.id()).processed()).isFalse();
+        jdbc.update("UPDATE stored_files SET expires_at = 0 WHERE inbox_token = ?", token);
+        service.cleanup();
+        assertThat(service.resolveCode(old.code()).token()).isEqualTo(token);
+        mvc.perform(post(base + "/files").with(csrf()).param("name","again.txt")
+                .contentType(MediaType.APPLICATION_OCTET_STREAM).content(data)).andExpect(status().isOk());
+    }
+
+    @Test
+    void adminSeesActualPartBytesAndCanCancelPausedInbox() throws Exception {
+        var box = service.createInbox(new InboxRequest("任务", "", "", 0, 100, 1, 100, 7));
+        String id = UUID.randomUUID().toString();
+        byte[] data = {1, 2, 3};
+        chunks.create(new Models.UploadRequest(id, "part.bin", 3, hash(data), null), box.token());
+        mvc.perform(get("/api/admin/upload-tasks")).andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/admin/upload-tasks").with(user("admin").roles("ADMIN")))
+                .andExpect(jsonPath("$[0].uploadedBytes").value(0));
+        chunks.part(id, box.token(), 0, hash(data), new ByteArrayInputStream(data));
+        service.updateInbox(box.token(), new Models.InboxUpdate(null, true, null));
+        mvc.perform(get("/api/admin/upload-tasks").with(user("admin").roles("ADMIN")))
+                .andExpect(jsonPath("$[0].uploadedBytes").value(3))
+                .andExpect(jsonPath("$[0].inboxToken").value(box.token()));
+        mvc.perform(delete("/api/admin/upload-tasks/" + id).with(user("admin").roles("ADMIN")).with(csrf()))
+                .andExpect(status().isOk());
+        assertThat(service.stats().get("reservedBytes")).isEqualTo(0L);
+        assertThat(chunks.pending()).isEmpty();
+        assertThat(Files.exists(DATA.resolve("uploads").resolve(id))).isFalse();
+    }
+
+    @Test
+    void quickSendRetriesReturnOneShareForTheWholeBatch() throws Exception {
+        String first = upload("first.txt", "1").get("id").asText();
+        String second = upload("second.txt", "2").get("id").asText();
+        var request = new Models.ShareRequest(List.of(first, second), "批量", "", "1234", 3);
+        UUID batch = UUID.randomUUID();
+        for (int i = 0; i < 2; i++) {
+            mvc.perform(post("/api/admin/shares").with(user("admin").roles("ADMIN")).with(csrf())
+                    .header("Idempotency-Key", batch).contentType(MediaType.APPLICATION_JSON)
+                    .content(mapper.writeValueAsString(request))).andExpect(status().isOk());
+        }
+        assertThat(service.links()).hasSize(1);
+        String token = service.links().getFirst().token();
+        assertThat(service.shareFiles(token)).hasSize(2);
+        mvc.perform(get("/api/public/links/" + token)).andExpect(jsonPath("$.locked").value(true));
     }
 
     private static String hash(byte[] bytes) throws Exception {
