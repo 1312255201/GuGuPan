@@ -20,12 +20,14 @@ import org.springframework.web.bind.annotation.*;
 @RestController
 @RequestMapping("/api")
 public class PanController {
+    private final Accounts accounts;
     private final PanService service;
     private final RequestLimiter limiter;
     private final SessionRegistry sessions;
     private final ChunkService chunks;
 
-    public PanController(PanService service, RequestLimiter limiter, SessionRegistry sessions, ChunkService chunks) {
+    public PanController(Accounts accounts, PanService service, RequestLimiter limiter, SessionRegistry sessions, ChunkService chunks) {
+        this.accounts = accounts;
         this.service = service;
         this.limiter = limiter;
         this.sessions = sessions;
@@ -37,8 +39,20 @@ public class PanController {
         boolean authenticated = authentication != null && authentication.isAuthenticated()
                 && !(authentication instanceof AnonymousAuthenticationToken);
         return Map.of("authenticated", authenticated,
+                "admin", authenticated && authentication.getAuthorities().stream().anyMatch(a -> a.getAuthority().equals("ROLE_ADMIN")),
                 "username", authenticated ? authentication.getName() : "",
                 "csrfToken", csrfToken.getToken());
+    }
+
+    @GetMapping("/admin/users")
+    List<MemberInfo> members() { return accounts.list(); }
+
+    @PostMapping("/admin/users")
+    void createMember(@Valid @RequestBody NewMember request) { accounts.create(request); }
+
+    @PatchMapping("/admin/users/{username}")
+    void updateMember(@PathVariable String username, @Valid @RequestBody MemberUpdate request) {
+        accounts.update(username, request);
     }
 
     @GetMapping("/health")
@@ -47,8 +61,13 @@ public class PanController {
     }
 
     @GetMapping("/admin/stats")
-    Map<String, Object> stats() {
+    Map<String, Object> adminStats() {
         return service.stats();
+    }
+
+    @GetMapping("/workspace/stats")
+    Map<String, Object> stats() {
+        return service.workspaceStats();
     }
 
     @GetMapping("/admin/settings")
@@ -61,51 +80,57 @@ public class PanController {
         return service.updateSettings(request);
     }
 
-    @PostMapping("/admin/password")
+    @PostMapping({"/admin/password", "/workspace/password"})
     Map<String, Boolean> changePassword(@Valid @RequestBody ChangePasswordRequest request,
                                        HttpServletRequest http) throws IOException {
         limiter.check("password:" + http.getRemoteAddr(), 20);
-        service.changePassword(request);
-        for (Object principal : sessions.getAllPrincipals()) {
-            sessions.getAllSessions(principal, false).forEach(session -> session.expireNow());
+        if (Accounts.owner().isEmpty()) {
+            service.changePassword(request);
+            for (Object principal : sessions.getAllPrincipals()) {
+                if (principal instanceof org.springframework.security.core.userdetails.UserDetails user
+                        && user.getUsername().equals(http.getUserPrincipal().getName()))
+                    sessions.getAllSessions(principal, false).forEach(session -> session.expireNow());
+            }
+        } else {
+            accounts.changePassword(request);
         }
         http.getSession().invalidate();
         return Map.of("ok", true);
     }
 
-    @GetMapping("/admin/files")
+    @GetMapping({"/admin/files", "/workspace/files"})
     List<FileItem> files() {
-        return service.files();
+        return service.workspaceFiles();
     }
 
-    @PostMapping(value = "/admin/files", consumes = MediaType.APPLICATION_OCTET_STREAM_VALUE)
+    @PostMapping(value = {"/admin/files", "/workspace/files"}, consumes = MediaType.APPLICATION_OCTET_STREAM_VALUE)
     FileItem upload(@RequestParam String name, @RequestParam(required = false) Integer days,
                     HttpServletRequest request) throws IOException {
         return service.upload(request.getInputStream(), name, request.getContentLengthLong(), days, null);
     }
 
-    @GetMapping("/admin/files/{id}/download")
+    @GetMapping({"/admin/files/{id}/download", "/workspace/files/{id}/download"})
     ResponseEntity<Resource> download(@PathVariable String id) {
-        return downloadResponse(service.availableFile(id));
+        return downloadResponse(service.workspaceFile(id));
     }
 
-    @DeleteMapping("/admin/files/{id}")
+    @DeleteMapping({"/admin/files/{id}", "/workspace/files/{id}"})
     Map<String, Boolean> delete(@PathVariable String id) throws IOException {
-        service.deleteFile(id);
+        service.removeWorkspaceFile(id);
         return Map.of("ok", true);
     }
 
-    @PatchMapping("/admin/files/{id}")
+    @PatchMapping({"/admin/files/{id}", "/workspace/files/{id}"})
     FileItem extend(@PathVariable String id, @Valid @RequestBody RetentionRequest request) {
         return service.extendFile(id, request.days());
     }
 
-    @GetMapping("/admin/links")
+    @GetMapping({"/admin/links", "/workspace/links"})
     List<LinkItem> links() {
-        return service.links();
+        return service.workspaceLinks();
     }
 
-    @PostMapping("/admin/shares")
+    @PostMapping({"/admin/shares", "/workspace/shares"})
     LinkItem share(@Valid @RequestBody ShareRequest request, @RequestHeader(value = "Idempotency-Key", required = false) UUID batchId) {
         return service.createShare(request, batchId);
     }
@@ -129,7 +154,7 @@ public class PanController {
     @DeleteMapping("/admin/upload-tasks/{id}")
     void cancelPending(@PathVariable UUID id) throws IOException { chunks.cancelPending(id.toString()); }
 
-    @DeleteMapping("/admin/links/{token}")
+    @DeleteMapping({"/admin/links/{token}", "/workspace/links/{token}"})
     Map<String, Boolean> revoke(@PathVariable String token) {
         service.revokeLink(token);
         return Map.of("ok", true);
@@ -214,7 +239,7 @@ public class PanController {
         return service.createText(request);
     }
 
-    @PostMapping({"/admin/uploads", "/public/links/{token}/uploads"})
+    @PostMapping({"/admin/uploads", "/workspace/uploads", "/public/links/{token}/uploads"})
     Map<String, Object> startUpload(@PathVariable(required = false) String token,
                                     @Valid @RequestBody UploadRequest request, HttpServletRequest http) throws IOException {
         checkUploadAccess(token, http);
@@ -222,14 +247,14 @@ public class PanController {
         return chunks.create(request, token);
     }
 
-    @GetMapping({"/admin/uploads/{id}", "/public/links/{token}/uploads/{id}"})
+    @GetMapping({"/admin/uploads/{id}", "/workspace/uploads/{id}", "/public/links/{token}/uploads/{id}"})
     Map<String, Object> uploadStatus(@PathVariable(required = false) String token,
                                      @PathVariable String id, HttpServletRequest http) {
         checkUploadAccess(token, http);
         return chunks.status(id, token);
     }
 
-    @PutMapping(value = {"/admin/uploads/{id}/parts/{index}", "/public/links/{token}/uploads/{id}/parts/{index}"},
+    @PutMapping(value = {"/admin/uploads/{id}/parts/{index}", "/workspace/uploads/{id}/parts/{index}", "/public/links/{token}/uploads/{id}/parts/{index}"},
             consumes = MediaType.APPLICATION_OCTET_STREAM_VALUE)
     Map<String, Boolean> uploadPart(@PathVariable(required = false) String token, @PathVariable String id,
                                     @PathVariable int index, @RequestHeader("X-Chunk-SHA256") String hash,
@@ -239,7 +264,7 @@ public class PanController {
         return Map.of("ok", true);
     }
 
-    @PostMapping({"/admin/uploads/{id}/complete", "/public/links/{token}/uploads/{id}/complete"})
+    @PostMapping({"/admin/uploads/{id}/complete", "/workspace/uploads/{id}/complete", "/public/links/{token}/uploads/{id}/complete"})
     Map<String, Object> completeUpload(@PathVariable(required = false) String token,
                                        @PathVariable String id, HttpServletRequest http) throws IOException {
         checkUploadAccess(token, http);
@@ -247,7 +272,7 @@ public class PanController {
         return Map.of("name", file.name(), "size", file.size(), "received", true, "expiresAt", file.expiresAt());
     }
 
-    @DeleteMapping({"/admin/uploads/{id}", "/public/links/{token}/uploads/{id}"})
+    @DeleteMapping({"/admin/uploads/{id}", "/workspace/uploads/{id}", "/public/links/{token}/uploads/{id}"})
     Map<String, Boolean> cancelUpload(@PathVariable(required = false) String token,
                                       @PathVariable String id, HttpServletRequest http) throws IOException {
         checkUploadAccess(token, http);
@@ -259,10 +284,10 @@ public class PanController {
         if (token != null) requireGrant(service.activeLink(token, "INBOX"), http.getSession());
     }
 
-    @GetMapping("/admin/files/archive")
+    @GetMapping({"/admin/files/archive", "/workspace/files/archive"})
     ResponseEntity<org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody> adminArchive(@RequestParam List<String> ids) {
         if (ids.isEmpty() || ids.size() > 100) throw new ApiException(400, "请选择 1～100 个文件");
-        return archive(ids.stream().distinct().map(service::availableFile).toList());
+        return archive(ids.stream().distinct().map(service::workspaceFile).toList());
     }
 
     @GetMapping("/public/links/{token}/archive")

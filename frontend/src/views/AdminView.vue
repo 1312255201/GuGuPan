@@ -3,6 +3,7 @@ import { computed, ref, watch, onMounted, onBeforeUnmount } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import {
   FolderOpen,
+  Users,
   FileText,
   Link2,
   Inbox,
@@ -34,6 +35,7 @@ import UploadBox from "../components/UploadBox.vue";
 import Modal from "../components/Modal.vue";
 import QuickSend from "../components/QuickSend.vue";
 import UploadTasks from "../components/UploadTasks.vue";
+import UserPanel from "../components/UserPanel.vue";
 import TextPanel from "../components/TextPanel.vue";
 import {
   api,
@@ -138,11 +140,13 @@ const currentPassword = ref("");
 const newPassword = ref("");
 const repeatPassword = ref("");
 
-const tab = computed(() =>
-  ["shares", "inboxes", "texts", "settings"].includes(String(route.params.tab))
-    ? String(route.params.tab)
-    : "files",
-);
+const tab = computed(() => {
+  const name = String(route.params.tab);
+  const allowed = auth.admin
+    ? ["shares", "inboxes", "texts", "users", "settings"]
+    : ["shares", "settings"];
+  return allowed.includes(name) ? name : "files";
+});
 const heading = computed(
   () =>
     ({
@@ -150,7 +154,8 @@ const heading = computed(
       shares: "分享链接",
       texts: "文本中转",
       inboxes: "收件箱",
-      settings: "系统设置",
+      users: "用户管理",
+      settings: auth.admin ? "系统设置" : "账号设置",
     })[tab.value],
 );
 const subheading = computed(
@@ -160,7 +165,10 @@ const subheading = computed(
       shares: "管理你发出的每一份文件。",
       texts: "把文字和链接送到另一台设备。",
       inboxes: "创建一个链接，让文件向你飞来。",
-      settings: "管理存储空间和管理员账号。",
+      users: "开通文件分享账号，管理登录权限。",
+      settings: auth.admin
+        ? "管理存储空间和管理员账号。"
+        : "修改自己的登录密码。",
     })[tab.value],
 );
 const active = (link: LinkItem) =>
@@ -245,9 +253,9 @@ async function load() {
   loadError.value = "";
   try {
     const [files, links, summary] = await Promise.all([
-      api<FileItem[]>("/admin/files"),
-      api<LinkItem[]>("/admin/links"),
-      api<Stats>("/admin/stats"),
+      api<FileItem[]>("/workspace/files"),
+      api<LinkItem[]>("/workspace/links"),
+      api<Stats>("/workspace/stats"),
     ]);
     if (version !== loadVersion) return;
     allFiles.value = files;
@@ -320,7 +328,7 @@ async function createLink() {
     };
     result.value =
       modal.value === "share"
-        ? await api<LinkItem>("/admin/shares", "POST", {
+        ? await api<LinkItem>("/workspace/shares", "POST", {
             ...payload,
             fileIds: selected.value,
           })
@@ -368,7 +376,7 @@ async function removeFile(file: FileItem) {
   if (!window.confirm(`删除“${file.name}”？相关分享也将无法下载该文件。`))
     return;
   try {
-    await api(`/admin/files/${file.id}`, "DELETE");
+    await api(`/workspace/files/${file.id}`, "DELETE");
     toast("文件已删除");
     await load();
   } catch (error) {
@@ -377,7 +385,7 @@ async function removeFile(file: FileItem) {
 }
 async function extend(file: FileItem) {
   try {
-    await api(`/admin/files/${file.id}`, "PATCH", {
+    await api(`/workspace/files/${file.id}`, "PATCH", {
       days: stats.value?.settings.retentionDays || 7,
     });
     toast("已延长文件保留时间");
@@ -389,7 +397,7 @@ async function extend(file: FileItem) {
 async function revoke(link: LinkItem) {
   if (!window.confirm(`关闭“${link.title}”？链接和取件码会立即失效。`)) return;
   try {
-    await api(`/admin/links/${link.token}`, "DELETE");
+    await api(`/workspace/links/${link.token}`, "DELETE");
     toast("链接已关闭");
     await load();
   } catch (error) {
@@ -428,7 +436,7 @@ async function changePassword() {
   }
   saving.value = true;
   try {
-    await api("/admin/password", "POST", {
+    await api("/workspace/password", "POST", {
       currentPassword: currentPassword.value,
       newPassword: newPassword.value,
     });
@@ -459,22 +467,36 @@ async function changePassword() {
         <RouterLink to="/admin/shares" :class="{ active: tab === 'shares' }"
           ><Link2 :size="20" />分享链接</RouterLink
         >
-        <RouterLink to="/admin/texts" :class="{ active: tab === 'texts' }"
+        <RouterLink
+          v-if="auth.admin"
+          to="/admin/texts"
+          :class="{ active: tab === 'texts' }"
           ><FileText :size="20" />文本中转</RouterLink
         >
-        <RouterLink to="/admin/inboxes" :class="{ active: tab === 'inboxes' }"
+        <RouterLink
+          v-if="auth.admin"
+          to="/admin/inboxes"
+          :class="{ active: tab === 'inboxes' }"
           ><Inbox :size="20" />收件箱<span
             v-if="pendingTotal"
             class="nav-count"
             >{{ pendingTotal }}</span
           ></RouterLink
         >
+        <RouterLink
+          v-if="auth.admin"
+          to="/admin/users"
+          :class="{ active: tab === 'users' }"
+          ><Users :size="20" />用户管理</RouterLink
+        >
         <RouterLink to="/admin/settings" :class="{ active: tab === 'settings' }"
-          ><Settings2 :size="20" />系统设置</RouterLink
+          ><Settings2 :size="20" />{{
+            auth.admin ? "系统设置" : "账号设置"
+          }}</RouterLink
         >
       </nav>
       <div class="sidebar-bottom">
-        <div v-if="stats" class="storage-card">
+        <div v-if="stats && auth.admin" class="storage-card">
           <div class="storage-heading">
             <HardDrive :size="17" /><strong>存储空间</strong
             ><span>{{ Math.round(usedPercent) }}%</span>
@@ -493,7 +515,7 @@ async function changePassword() {
           }}</span>
           <div>
             <strong>{{ auth.username }}</strong
-            ><small>管理员</small>
+            ><small>{{ auth.admin ? "管理员" : "普通用户" }}</small>
           </div>
           <button
             class="icon-button"
@@ -548,7 +570,7 @@ async function changePassword() {
           <template v-if="tab === 'files'">
             <UploadBox
               ref="uploadBox"
-              endpoint="/admin/files"
+              endpoint="/workspace/files"
               :max-bytes="stats.settings.maxFileBytes"
               :days="stats.settings.retentionDays"
               @complete="load"
@@ -560,10 +582,10 @@ async function changePassword() {
               <div class="stat-card">
                 <span class="stat-icon green"><HardDrive :size="20" /></span>
                 <div>
-                  <span>已用空间</span
+                  <span>{{ auth.admin ? "全站已用空间" : "我的文件占用" }}</span
                   ><strong
                     >{{ bytes(stats.usedBytes)
-                    }}<small>
+                    }}<small v-if="auth.admin">
                       / {{ bytes(stats.settings.quotaBytes) }}</small
                     ></strong
                   >
@@ -586,7 +608,7 @@ async function changePassword() {
             </div>
             <section class="file-section">
               <div class="file-toolbar">
-                <div class="filter-tabs">
+                <div v-if="auth.admin" class="filter-tabs">
                   <button
                     :class="{ active: source === 'all' }"
                     @click="source = 'all'"
@@ -631,7 +653,7 @@ async function changePassword() {
               <div v-if="selected.length" class="selection-bar">
                 <a
                   class="text-button"
-                  :href="`/api/admin/files/archive?${archiveQuery}`"
+                  :href="`/api/workspace/files/archive?${archiveQuery}`"
                   ><Download :size="16" />打包下载</a
                 >
                 <button
@@ -737,7 +759,7 @@ async function changePassword() {
                           <template v-if="file.expiresAt > Date.now()"
                             ><a
                               class="icon-button"
-                              :href="`/api/admin/files/${file.id}/download`"
+                              :href="`/api/workspace/files/${file.id}/download`"
                               aria-label="下载文件"
                               title="下载"
                               ><Download :size="17" /></a
@@ -878,9 +900,7 @@ async function changePassword() {
                   </button>
                   <span
                     >文件保留
-                    {{
-                      link.retentionDays ?? stats.settings.retentionDays
-                    }}
+                    {{ link.retentionDays ?? stats.settings.retentionDays }}
                     天</span
                   >
                 </div>
@@ -960,10 +980,16 @@ async function changePassword() {
               </button>
             </div>
           </template>
+          <UserPanel v-else-if="tab === 'users' && auth.admin" />
           <template v-else-if="tab === 'settings'">
-            <UploadTasks :stats="stats" :names="inboxNames" @changed="load" />
+            <UploadTasks
+              v-if="auth.admin"
+              :stats="stats"
+              :names="inboxNames"
+              @changed="load"
+            />
             <div class="settings-grid">
-              <section class="settings-card">
+              <section v-if="auth.admin" class="settings-card">
                 <div class="settings-heading">
                   <HardDrive :size="21" />
                   <h2>存储设置</h2>
@@ -1033,7 +1059,7 @@ async function changePassword() {
                       required
                   /></label>
                   <p class="form-help">
-                    修改后所有管理会话都会退出，需要使用新密码重新登录。
+                    修改后，此账号需要在各设备上重新登录。
                   </p>
                   <button class="button secondary" :disabled="saving">
                     更新密码

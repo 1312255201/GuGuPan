@@ -49,6 +49,9 @@ interface UploadStatus {
 const input = ref<HTMLInputElement>();
 const tasks = reactive<Task[]>([]);
 const dragging = ref(false);
+const workspaceUser = props.endpoint.startsWith("/workspace/")
+  ? auth.username
+  : "";
 const endpoint = props.endpoint.replace(/\/files$/, "/uploads");
 let running = false;
 let disposed = false;
@@ -204,7 +207,12 @@ async function process() {
       try {
         const hash = await fingerprint(current);
         if (interrupted(current)) continue;
-        current.storageKey = `gugupan-upload:${endpoint}:${hash}:${current.file.name}`;
+        const cacheScope = workspaceUser
+          ? auth.admin
+            ? "/admin/uploads"
+            : endpoint + ":" + workspaceUser
+          : endpoint;
+        current.storageKey = `gugupan-upload:${cacheScope}:${hash}:${current.file.name}`;
         let status: UploadStatus | undefined;
         let savedId = cached(current.storageKey);
         if (savedId) {

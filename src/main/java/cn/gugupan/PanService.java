@@ -138,6 +138,45 @@ public class PanService {
         }
     }
 
+    public Map<String, Object> workspaceStats() {
+        String owner = Accounts.owner();
+        if (owner.isEmpty()) {
+            Map<String, Object> summary = new HashMap<>(stats());
+            summary.put("fileCount", jdbc.queryForObject("SELECT COUNT(*) FROM stored_files WHERE owner_name = ''", Long.class));
+            return summary;
+        }
+        Settings config = settings();
+        return jdbc.queryForObject("""
+                SELECT COUNT(*), COALESCE(SUM(size_bytes), 0),
+                       (SELECT COALESCE(SUM(size_bytes), 0) FROM upload_sessions WHERE owner_name = ? AND NOT finished)
+                FROM stored_files WHERE owner_name = ?
+                """, (row, i) -> Map.of("fileCount", row.getLong(1), "usedBytes", row.getLong(2),
+                        "reservedBytes", row.getLong(3),
+                        "settings", new Settings(owner, config.quotaBytes(), config.maxFileBytes(), config.retentionDays())), owner, owner);
+    }
+
+    public List<FileItem> workspaceFiles() {
+        return jdbc.query("SELECT " + FILE_COLUMNS + " FROM stored_files WHERE owner_name = ? ORDER BY created_at DESC",
+                FILE_MAPPER, Accounts.owner());
+    }
+
+    private void requireOwnedFile(String id) {
+        if (jdbc.queryForObject("SELECT COUNT(*) FROM stored_files WHERE id = ? AND owner_name = ?",
+                Integer.class, id, Accounts.owner()) != 1) throw new ApiException(404, "文件不存在或已删除");
+    }
+
+    public FileItem workspaceFile(String id) {
+        requireOwnedFile(id);
+        return availableFile(id);
+    }
+
+    public void removeWorkspaceFile(String id) throws IOException {
+        synchronized (quotaLock) {
+            requireOwnedFile(id);
+            deleteFile(id);
+        }
+    }
+
     public List<FileItem> files() {
         return jdbc.query("SELECT " + FILE_COLUMNS + " FROM stored_files ORDER BY created_at DESC", FILE_MAPPER);
     }
@@ -202,8 +241,8 @@ public class PanService {
                 FileItem result = new FileItem(id, name, size, inboxToken, now + days * DAY_MS, now, false);
                 Files.move(temporary, destination, StandardCopyOption.ATOMIC_MOVE);
                 transactions.executeWithoutResult(status -> jdbc.update(
-                        "INSERT INTO stored_files (id, original_name, size_bytes, inbox_token, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                        result.id(), result.name(), result.size(), result.inboxToken(), result.expiresAt(), result.createdAt()));
+                        "INSERT INTO stored_files (id, original_name, size_bytes, inbox_token, expires_at, created_at, owner_name) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        result.id(), result.name(), result.size(), result.inboxToken(), result.expiresAt(), result.createdAt(), inboxToken == null ? Accounts.owner() : ""));
                 committed = true;
                 return result;
             }
@@ -270,8 +309,8 @@ public class PanService {
             // A previous process may have moved the bytes just before its transaction was rolled back.
             if (Files.exists(staging)) Files.move(staging, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             transactions.executeWithoutResult(status -> {
-                jdbc.update("INSERT INTO stored_files (id, original_name, size_bytes, inbox_token, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                        id, name, size, inboxToken, result.expiresAt(), now);
+                jdbc.update("INSERT INTO stored_files (id, original_name, size_bytes, inbox_token, expires_at, created_at, owner_name) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        id, name, size, inboxToken, result.expiresAt(), now, inboxToken == null ? Accounts.owner() : "");
                 jdbc.update("UPDATE upload_sessions SET finished = TRUE WHERE id = ?", id);
             });
             reservations.remove(id);
@@ -307,10 +346,20 @@ public class PanService {
 
     public FileItem extendFile(String id, int days) {
         synchronized (quotaLock) {
-            availableFile(id);
+            workspaceFile(id);
             jdbc.update("UPDATE stored_files SET expires_at = ? WHERE id = ?", System.currentTimeMillis() + days * DAY_MS, id);
             return file(id);
         }
+    }
+
+    public List<LinkItem> workspaceLinks() {
+        return jdbc.query("SELECT " + LINK_COLUMNS + " FROM transfer_links WHERE owner_name = ? ORDER BY created_at DESC",
+                LINK_MAPPER, Accounts.owner());
+    }
+
+    private void requireOwnedLink(String token) {
+        if (jdbc.queryForObject("SELECT COUNT(*) FROM transfer_links WHERE token = ? AND owner_name = ?",
+                Integer.class, token, Accounts.owner()) != 1) throw new ApiException(404, "链接不存在");
     }
 
     public List<LinkItem> links() {
@@ -324,6 +373,8 @@ public class PanService {
 
     public LinkItem activeLink(String token, String kind) {
         LinkItem link = link(token);
+        if (jdbc.queryForObject("SELECT COUNT(*) FROM transfer_links l JOIN member_accounts m ON l.owner_name = m.username WHERE l.token = ? AND NOT m.enabled",
+                Integer.class, token) > 0) throw new ApiException(410, "链接不可用");
         if (link.revoked() || (link.expiresAt() != 0 && link.expiresAt() <= System.currentTimeMillis())) {
             throw new ApiException(410, "链接已过期或已关闭");
         }
@@ -364,10 +415,13 @@ public class PanService {
         synchronized (quotaLock) {
             if (batchId != null) {
                 List<String> existing = jdbc.queryForList("SELECT token FROM transfer_links WHERE batch_id = ?", String.class, batchId);
-                if (!existing.isEmpty()) return link(existing.getFirst());
+                if (!existing.isEmpty()) {
+                    requireOwnedLink(existing.getFirst());
+                    return link(existing.getFirst());
+                }
             }
             List<String> ids = request.fileIds().stream().distinct().toList();
-            ids.forEach(this::availableFile);
+            ids.forEach(this::workspaceFile);
             return transactions.execute(status -> {
                 LinkItem link = insertLink("SHARE", request.title(), request.note(), request.password(), request.days(), 0, 0, 0);
                 if (batchId != null) jdbc.update("UPDATE transfer_links SET batch_id = ? WHERE token = ?", batchId, link.token());
@@ -424,7 +478,7 @@ public class PanService {
 
     public void revokeLink(String token) {
         synchronized (quotaLock) {
-            link(token);
+            requireOwnedLink(token);
             jdbc.update("UPDATE transfer_links SET revoked = TRUE WHERE token = ?", token);
         }
     }
@@ -446,9 +500,9 @@ public class PanService {
             hash = passwords.encode(password);
         }
         long now = System.currentTimeMillis();
-        jdbc.update("INSERT INTO transfer_links (token, pickup_code, kind, title, note, password_hash, expires_at, revoked, quota_bytes, max_files, max_file_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, FALSE, ?, ?, ?, ?)",
+        jdbc.update("INSERT INTO transfer_links (token, pickup_code, kind, title, note, password_hash, expires_at, revoked, quota_bytes, max_files, max_file_bytes, created_at, owner_name) VALUES (?, ?, ?, ?, ?, ?, ?, FALSE, ?, ?, ?, ?, ?)",
                 token, code, kind, title.trim(), note == null ? "" : note.trim(), hash,
-                days == 0 ? 0L : now + days * DAY_MS, quota, maxFiles, maxFile, now);
+                days == 0 ? 0L : now + days * DAY_MS, quota, maxFiles, maxFile, now, Accounts.owner());
         return link(token);
     }
 

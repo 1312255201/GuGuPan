@@ -55,6 +55,7 @@ class TransferIntegrationTest {
         service.cleanup();
         for (var file : service.files()) service.deleteFile(file.id());
         jdbc.update("DELETE FROM transfer_links");
+        jdbc.update("DELETE FROM member_accounts");
         service.updateSettings(new SettingsRequest(1024, 512, 7));
     }
 
@@ -392,6 +393,107 @@ class TransferIntegrationTest {
         String token = service.links().getFirst().token();
         assertThat(service.shareFiles(token)).hasSize(2);
         mvc.perform(get("/api/public/links/" + token)).andExpect(jsonPath("$.locked").value(true));
+    }
+
+    private MockHttpSession login(String name, String password) throws Exception {
+        var result = mvc.perform(post("/api/auth/login").with(csrf()).param("username", name).param("password", password))
+                .andExpect(status().isOk()).andReturn();
+        return (MockHttpSession) result.getRequest().getSession();
+    }
+
+    private MockHttpSession openAccount(String username) throws Exception {
+        mvc.perform(post("/api/admin/users").with(user("admin").roles("ADMIN")).with(csrf())
+                .contentType(MediaType.APPLICATION_JSON).content(mapper.writeValueAsBytes(
+                        Map.of("username", username, "password", "MemberPass123")))).andExpect(status().isOk());
+        return login(username, "MemberPass123");
+    }
+
+    @Test
+    void memberWorkspacesAreIsolatedForFilesSharesAndChunks() throws Exception {
+        var alice = openAccount("alice");
+        var bob = openAccount("bob");
+        mvc.perform(get("/api/auth/session").session(alice)).andExpect(jsonPath("$.admin").value(false));
+        for (String path : List.of("settings", "files", "users", "links", "upload-tasks")) {
+            mvc.perform(get("/api/admin/" + path).session(alice)).andExpect(status().isForbidden());
+        }
+        mvc.perform(post("/api/admin/users").session(alice).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                .content("{}")).andExpect(status().isForbidden());
+        mvc.perform(get("/api/workspace/files")).andExpect(status().isUnauthorized());
+        String id = UUID.randomUUID().toString();
+        String base = "/api/workspace/uploads/" + id;
+        byte[] data = {4, 5, 6};
+        var upload = new Models.UploadRequest(id, "private.bin", data.length, hash(data), null);
+        mvc.perform(post("/api/workspace/uploads").session(alice).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                .content(mapper.writeValueAsBytes(upload))).andExpect(status().isOk());
+        mvc.perform(get(base).session(bob)).andExpect(status().isNotFound());
+        mvc.perform(delete(base).session(bob).with(csrf())).andExpect(status().isNotFound());
+        mvc.perform(put(base + "/parts/0").session(alice).with(csrf()).header("X-Chunk-SHA256", hash(data))
+                .contentType(MediaType.APPLICATION_OCTET_STREAM).content(data)).andExpect(status().isOk());
+        mvc.perform(post(base + "/complete").session(bob).with(csrf())).andExpect(status().isNotFound());
+        mvc.perform(post(base + "/complete").session(alice).with(csrf())).andExpect(status().isOk());
+        mvc.perform(get("/api/workspace/files").session(alice)).andExpect(jsonPath("$[0].id").value(id));
+        mvc.perform(get("/api/workspace/files").session(bob)).andExpect(jsonPath("$").isEmpty());
+        mvc.perform(get("/api/workspace/stats").session(bob)).andExpect(jsonPath("$.usedBytes").value(0));
+        String file = "/api/workspace/files/" + id;
+        mvc.perform(get(file + "/download").session(bob)).andExpect(status().isNotFound());
+        mvc.perform(get("/api/workspace/files/archive").param("ids", id).session(bob)).andExpect(status().isNotFound());
+        mvc.perform(patch(file).session(bob).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                .content("{\"days\":7}")).andExpect(status().isNotFound());
+        mvc.perform(delete(file).session(bob).with(csrf())).andExpect(status().isNotFound());
+        UUID batch = UUID.randomUUID();
+        byte[] share = mapper.writeValueAsBytes(new Models.ShareRequest(List.of(id), "资料", "", "", 3));
+        mvc.perform(post("/api/workspace/shares").session(bob).with(csrf())
+                .contentType(MediaType.APPLICATION_JSON).content(share)).andExpect(status().isNotFound());
+        var result = mvc.perform(post("/api/workspace/shares").session(alice).with(csrf()).header("Idempotency-Key",batch)
+                .contentType(MediaType.APPLICATION_JSON).content(share)).andExpect(status().isOk()).andReturn();
+        String token = mapper.readTree(result.getResponse().getContentAsByteArray()).get("token").asText();
+        mvc.perform(post("/api/workspace/shares").session(bob).with(csrf()).header("Idempotency-Key",batch)
+                .contentType(MediaType.APPLICATION_JSON).content(share)).andExpect(status().isNotFound());
+        mvc.perform(get("/api/workspace/links").session(bob)).andExpect(jsonPath("$").isEmpty());
+        mvc.perform(delete("/api/workspace/links/" + token).session(bob).with(csrf())).andExpect(status().isNotFound());
+        String download = "/api/public/links/" + token + "/files/" + id;
+        mvc.perform(get(download)).andExpect(content().bytes(data));
+        for (boolean enabled : List.of(false, true)) {
+            mvc.perform(patch("/api/admin/users/alice").with(user("admin").roles("ADMIN")).with(csrf())
+                    .contentType(MediaType.APPLICATION_JSON).content(mapper.writeValueAsBytes(Map.of("enabled", enabled))))
+                    .andExpect(status().isOk());
+            if (!enabled) {
+                mvc.perform(get(download)).andExpect(status().isGone());
+                mvc.perform(get("/api/workspace/files").session(alice)).andExpect(status().isUnauthorized());
+                mvc.perform(post("/api/auth/login").with(csrf()).param("username", "alice")
+                        .param("password","MemberPass123")).andExpect(status().isUnauthorized());
+            }
+        }
+        mvc.perform(get(download)).andExpect(content().bytes(data));
+        mvc.perform(get("/api/workspace/files").session(bob)).andExpect(status().isOk());
+        mvc.perform(get("/api/admin/users").with(user("admin").roles("ADMIN")))
+                .andExpect(jsonPath("$[0].password").doesNotExist()).andExpect(jsonPath("$[0].passwordHash").doesNotExist());
+    }
+
+    @Test
+    void memberPasswordResetExpiresOnlyTargetSessionsAndBlocksDuplicateNames() throws Exception {
+        var alice = openAccount("alice");
+        var second = login("alice","MemberPass123");
+        var bob = openAccount("bob");
+        for (String duplicate : List.of("Alice", "ADMIN")) {
+            mvc.perform(post("/api/admin/users").with(user("admin").roles("ADMIN")).with(csrf())
+                    .contentType(MediaType.APPLICATION_JSON).content(mapper.writeValueAsBytes(
+                            Map.of("username", duplicate, "password", "AnotherPass123")))).andExpect(status().isConflict());
+        }
+        mvc.perform(patch("/api/admin/users/alice").with(user("admin").roles("ADMIN")).with(csrf())
+                .contentType(MediaType.APPLICATION_JSON).content(mapper.writeValueAsBytes(Map.of("password","ResetPass123"))))
+                .andExpect(status().isOk());
+        for (var session : List.of(alice, second))
+            mvc.perform(get("/api/workspace/files").session(session)).andExpect(status().isUnauthorized());
+        mvc.perform(get("/api/workspace/files").session(bob)).andExpect(status().isOk());
+        mvc.perform(post("/api/auth/login").with(csrf()).param("username","alice").param("password","MemberPass123"))
+                .andExpect(status().isUnauthorized());
+        var updated = login("alice", "ResetPass123");
+        mvc.perform(post("/api/workspace/password").session(updated).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                .content(mapper.writeValueAsBytes(new Models.ChangePasswordRequest("ResetPass123", "FinalPass456"))))
+                .andExpect(status().isOk());
+        login("alice", "FinalPass456");
+        login("admin", "TestPassword123!");
     }
 
     private static String hash(byte[] bytes) throws Exception {

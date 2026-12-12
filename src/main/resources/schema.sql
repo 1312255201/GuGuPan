@@ -56,3 +56,16 @@ ALTER TABLE transfer_links ADD COLUMN IF NOT EXISTS paused BOOLEAN DEFAULT FALSE
 ALTER TABLE transfer_links ADD COLUMN IF NOT EXISTS batch_id UUID;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_link_batch ON transfer_links(batch_id);
 ALTER TABLE stored_files ADD COLUMN IF NOT EXISTS processed BOOLEAN DEFAULT FALSE NOT NULL;
+
+CREATE TABLE IF NOT EXISTS member_accounts (
+  username VARCHAR(64) PRIMARY KEY,
+  password_hash VARCHAR(100) NOT NULL,
+  enabled BOOLEAN DEFAULT TRUE NOT NULL,
+  revision BIGINT DEFAULT 0 NOT NULL,
+  created_at BIGINT NOT NULL
+);
+ALTER TABLE stored_files ADD COLUMN IF NOT EXISTS owner_name VARCHAR(64) DEFAULT '' NOT NULL;
+ALTER TABLE transfer_links ADD COLUMN IF NOT EXISTS owner_name VARCHAR(64) DEFAULT '' NOT NULL;
+ALTER TABLE upload_sessions ADD COLUMN IF NOT EXISTS owner_name VARCHAR(64) DEFAULT '' NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_files_owner ON stored_files(owner_name);
+CREATE INDEX IF NOT EXISTS idx_links_owner ON transfer_links(owner_name);

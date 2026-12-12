@@ -49,6 +49,7 @@ export interface PublicLink {
 
 export const auth = reactive({
   authenticated: false,
+  admin: false,
   username: "",
   csrfToken: "",
 });
@@ -67,8 +68,18 @@ export async function refreshSession() {
     credentials: "same-origin",
     cache: "no-store",
   });
-  if (!response.ok) throw new Error("连接失败，请稍后重试");
-  Object.assign(auth, await response.json());
+  if (response.status === 401) auth.authenticated = false;
+  if (!response.ok) throw new Error("会话已失效，请重新登录");
+  const session = await response.json();
+  if (
+    auth.authenticated &&
+    session.authenticated &&
+    auth.username !== session.username
+  ) {
+    location.reload();
+    throw new Error("登录账号已切换，正在刷新页面");
+  }
+  Object.assign(auth, session);
   return auth;
 }
 export async function api<T>(

@@ -13,6 +13,11 @@ public final class Models {
                            boolean passwordProtected, long expiresAt, boolean revoked,
                            long quotaBytes, int maxFiles, long maxFileBytes, long createdAt, Integer retentionDays, boolean paused) {}
 
+    public record NewMember(@NotBlank @Pattern(regexp = "[a-zA-Z0-9_一-龥][a-zA-Z0-9_.一-龥-]{1,31}") String username,
+                            @NotBlank @Size(min = 10, max = 64) String password) {}
+    public record MemberUpdate(Boolean enabled, @Size(min = 10, max = 64) String password) {}
+    public record MemberInfo(String username, boolean enabled, long createdAt, long fileCount, long usedBytes) {}
+
     public record Settings(String username, long quotaBytes, long maxFileBytes, int retentionDays) {}
 
     public record ShareRequest(@NotEmpty @Size(max = 100) List<@NotBlank String> fileIds,
@@ -27,7 +32,7 @@ public final class Models {
 
     public record InboxUpdate(Boolean permanent, Boolean paused, @Min(1) @Max(365) Integer retentionDays) {}
     public record FileSelection(@NotEmpty @Size(max = 100) List<@NotBlank String> ids) {}
-    public record PendingUpload(String id, String name, String inboxToken, long size, long uploadedBytes, long expiresAt) {}
+    public record PendingUpload(String id, String name, String inboxToken, String ownerName, long size, long uploadedBytes, long expiresAt) {}
 
     public record PasswordRequest(@NotBlank @Size(max = 128) String password) {}
     public record ChangePasswordRequest(@NotBlank @Size(max = 128) String currentPassword,

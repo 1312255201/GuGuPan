@@ -28,7 +28,7 @@ async function publish() {
   error.value = "";
   try {
     const link = await api<LinkItem>(
-      "/admin/shares",
+      "/workspace/shares",
       "POST",
       {
         title: title.value,
@@ -85,7 +85,7 @@ function close() {
       </p>
       <UploadBox
         single-batch
-        endpoint="/admin/files"
+        endpoint="/workspace/files"
         :max-bytes="maxBytes"
         :days="days"
         :disabled="password.length > 0 && password.length < 4"

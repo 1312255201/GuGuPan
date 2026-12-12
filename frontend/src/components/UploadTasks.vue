@@ -7,6 +7,7 @@ interface Task {
   id: string;
   name: string;
   inboxToken: string | null;
+  ownerName: string;
   size: number;
   uploadedBytes: number;
   expiresAt: number;
@@ -68,7 +69,7 @@ onBeforeUnmount(() => clearInterval(timer));
           >{{
             task.inboxToken
               ? names.get(task.inboxToken) || "收件箱"
-              : "我的上传"
+              : task.ownerName || "我的上传"
           }}
           · 已传 {{ bytes(task.uploadedBytes) }} / {{ bytes(task.size) }} ·
           {{ date(task.expiresAt) }} 到期</small

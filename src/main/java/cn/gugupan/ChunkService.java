@@ -42,8 +42,8 @@ public class ChunkService {
             int days = files.reserveUpload(id, request.size(), request.days(), inbox);
             try {
                 Files.createFile(directory.resolve(id));
-                jdbc.update("INSERT INTO upload_sessions (id, original_name, size_bytes, sha256, inbox_token, retention_days, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        id, name, request.size(), request.sha256(), inbox, days, System.currentTimeMillis() + 86_400_000);
+                jdbc.update("INSERT INTO upload_sessions (id, original_name, size_bytes, sha256, inbox_token, retention_days, expires_at, owner_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        id, name, request.size(), request.sha256(), inbox, days, System.currentTimeMillis() + 86_400_000, inbox == null ? Accounts.owner() : "");
             } catch (IOException | RuntimeException exception) {
                 files.releaseUpload(id);
                 Files.deleteIfExists(directory.resolve(id));
@@ -116,14 +116,14 @@ public class ChunkService {
 
     public List<PendingUpload> pending() {
         return jdbc.query("""
-            SELECT u.id, u.original_name, u.inbox_token, u.size_bytes, u.expires_at,
+            SELECT u.id, u.original_name, u.inbox_token, u.owner_name, u.size_bytes, u.expires_at,
                    COALESCE(SUM(CASE WHEN p.part_index IS NULL THEN 0 ELSE
                       LEAST(?, u.size_bytes - CAST(p.part_index AS BIGINT) * ?) END), 0) AS uploaded
             FROM upload_sessions u LEFT JOIN upload_parts p ON p.upload_id = u.id
-            WHERE u.finished = FALSE GROUP BY u.id, u.original_name, u.inbox_token, u.size_bytes, u.expires_at
+            WHERE u.finished = FALSE GROUP BY u.id, u.original_name, u.inbox_token, u.owner_name, u.size_bytes, u.expires_at
             ORDER BY u.expires_at
             """, (row, n) -> new PendingUpload(row.getString("id"), row.getString("original_name"),
-                row.getString("inbox_token"), row.getLong("size_bytes"), row.getLong("uploaded"),
+                row.getString("inbox_token"), row.getString("owner_name"), row.getLong("size_bytes"), row.getLong("uploaded"),
                 row.getLong("expires_at")), CHUNK_SIZE, CHUNK_SIZE);
     }
 
@@ -139,9 +139,9 @@ public class ChunkService {
     }
 
     private Upload owned(String id, String inbox) {
-        Upload upload = jdbc.query("SELECT id, original_name, size_bytes, sha256, inbox_token, retention_days, expires_at, finished FROM upload_sessions WHERE id = ?",
+        Upload upload = jdbc.query("SELECT id, original_name, size_bytes, sha256, inbox_token, retention_days, expires_at, finished FROM upload_sessions WHERE id = ? AND owner_name = ?",
                 (row, index) -> new Upload(row.getString(1), row.getString(2), row.getLong(3), row.getString(4),
-                        row.getString(5), row.getInt(6), row.getLong(7), row.getBoolean(8)), id)
+                        row.getString(5), row.getInt(6), row.getLong(7), row.getBoolean(8)), id, inbox == null ? Accounts.owner() : "")
                 .stream().findFirst().orElseThrow(() -> new ApiException(404, "上传任务不存在，请重新选择文件"));
         if (!Objects.equals(upload.inbox(), inbox)) throw new ApiException(404, "上传任务不存在");
         if (upload.expiresAt() <= System.currentTimeMillis()) throw new ApiException(410, "上传任务已过期，请重新上传");

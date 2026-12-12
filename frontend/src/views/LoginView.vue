@@ -5,7 +5,7 @@ import { ArrowLeft, ArrowRight, Loader2, LockKeyhole } from "lucide-vue-next";
 import Brand from "../components/Brand.vue";
 import { api, refreshSession, message } from "../api";
 const router = useRouter();
-const username = ref("admin");
+const username = ref("");
 const password = ref("");
 const busy = ref(false);
 const error = ref("");
@@ -41,10 +41,10 @@ async function login() {
       <section class="login-card">
         <span class="login-lock"><LockKeyhole :size="26" /></span>
         <h1>欢迎回到咕咕盘</h1>
-        <p class="muted">登录后管理文件、分享和收件箱</p>
+        <p class="muted">登录后上传文件并创建分享链接</p>
         <form class="form-stack" @submit.prevent="login">
           <label
-            >管理员账号<input
+            >账号<input
               v-model="username"
               autocomplete="username"
               maxlength="64"
@@ -65,7 +65,7 @@ async function login() {
           </button>
         </form>
         <p class="login-help">
-          首次登录密码见服务器数据目录中的<br /><code
+          普通账号请联系管理员开通。管理员初始密码见<br /><code
             >initial-admin-password.txt</code
           >
         </p>

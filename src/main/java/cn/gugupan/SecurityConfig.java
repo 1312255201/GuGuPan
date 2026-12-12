@@ -8,6 +8,7 @@ import java.io.IOException;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.core.userdetails.User;
 import org.springframework.security.core.userdetails.UserDetailsService;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
@@ -38,20 +39,21 @@ public class SecurityConfig {
     }
 
     @Bean
-    UserDetailsService userDetailsService(PanService service) {
+    UserDetailsService userDetailsService(PanService service, Accounts accounts) {
         return username -> {
             if (!service.settings().username().equals(username)) {
-                throw new org.springframework.security.core.userdetails.UsernameNotFoundException("用户不存在");
+                return accounts.find(username);
             }
             return User.withUsername(username).password(service.adminPasswordHash()).roles("ADMIN").build();
         };
     }
 
     @Bean
-    SecurityFilterChain filterChain(HttpSecurity http, RequestLimiter limiter, SessionRegistry sessions) throws Exception {
+    SecurityFilterChain filterChain(HttpSecurity http, RequestLimiter limiter, SessionRegistry sessions, Accounts accounts) throws Exception {
         http.csrf(csrf -> csrf.csrfTokenRequestHandler(new CsrfTokenRequestAttributeHandler()))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers("/api/admin/**").hasRole("ADMIN")
+                        .requestMatchers("/api/workspace/**").hasAnyRole("ADMIN", "MEMBER")
                         .anyRequest().permitAll())
                 .formLogin(form -> form.loginPage("/login").loginProcessingUrl("/api/auth/login")
                         .successHandler((request, response, authentication) -> json(response, 200, "登录成功"))
@@ -73,6 +75,17 @@ public class SecurityConfig {
                         try {
                             if ("POST".equals(request.getMethod()) && "/api/auth/login".equals(request.getServletPath())) {
                                 limiter.check("login:" + request.getRemoteAddr(), 30);
+                            }
+                            var authentication = SecurityContextHolder.getContext().getAuthentication();
+                            if (authentication != null && authentication.getPrincipal() instanceof Accounts.Member member
+                                    && !accounts.current(member)) {
+                                SecurityContextHolder.clearContext();
+                                var session = request.getSession(false);
+                                if (session != null) session.invalidate();
+                                if (request.getServletPath().startsWith("/api/")) {
+                                    json(response, 401, "账号状态已改变，请重新登录");
+                                    return;
+                                }
                             }
                             chain.doFilter(request, response);
                         } catch (ApiException exception) {
